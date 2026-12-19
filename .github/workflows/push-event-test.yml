@@ -1,0 +1,10 @@
+name: push-event-test
+on:
+  push:
+    branches: [dev]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test push event
+        run: echo 'GitHub Actions push events work.'
