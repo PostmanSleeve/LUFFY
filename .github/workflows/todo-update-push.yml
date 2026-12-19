@@ -1,0 +1,198 @@
+name: todo-update-push
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-complete-todo-list
+  cancel-in-progress: false
+
+jobs:
+  update-readme:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Fetch main and dev refs
+        run: |
+          git fetch --no-tags --depth=0 origin \
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/dev:refs/remotes/origin/dev'
+
+      - name: Update README TODO section
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          root = pathlib.Path.cwd()
+
+          def git_diff_names():
+              cmd = [
+                  'git', 'diff', '--name-only',
+                  'origin/main...origin/dev', '--', '*.py'
+              ]
+              proc = subprocess.run(cmd, cwd=root, text=True, capture_output=True)
+              if proc.returncode != 0:
+                  fallback = [
+                      'git', 'diff', '--name-only',
+                      'origin/main', 'origin/dev', '--', '*.py'
+                  ]
+                  proc = subprocess.run(
+                      fallback, cwd=root, text=True, capture_output=True
+                  )
+              if proc.returncode != 0:
+                  raise SystemExit(proc.stderr.strip())
+              return proc.stdout
+
+          changed_paths = sorted({
+              path for path in git_diff_names().splitlines()
+              if path.endswith('.py')
+          })
+          print('Changed Python files:', changed_paths)
+          if not changed_paths:
+              raise SystemExit('No Python changes found between main and dev.')
+
+          readme_path = root / 'README.md'
+          original_text = readme_path.read_text(encoding='utf-8')
+          lines = original_text.splitlines(keepends=True)
+          title = '### 📝 Complete TODO List'
+          heading_matches = [
+              index for index, line in enumerate(lines)
+              if line.rstrip('\r\n') == title
+          ]
+          if len(heading_matches) != 1:
+              raise SystemExit(
+                  f'Expected one TODO heading, found {len(heading_matches)}'
+              )
+          heading_index = heading_matches[0]
+          section_end = next(
+              (
+                  index for index in range(heading_index + 1, len(lines))
+                  if lines[index].startswith('## ')
+              ),
+              None,
+          )
+          if section_end is None:
+              raise SystemExit('Could not locate the end of the TODO section.')
+
+          bullet_re = re.compile(
+              r'^- \[ \] \*\*(.+?):(\d+)\*\* - (.*?)\s*$'
+          )
+          old_entries = []
+          raw_lines = {}
+          for line_index in range(heading_index + 1, section_end):
+              line = lines[line_index].rstrip('\r\n')
+              if not line.strip():
+                  continue
+              match = bullet_re.match(line)
+              if not match:
+                  raise SystemExit(f'Unexpected TODO section line: {line}')
+              entry = (
+                  match.group(1), int(match.group(2)), match.group(3)
+              )
+              old_entries.append(entry)
+              raw_lines[entry] = line
+
+          changed_set = set(changed_paths)
+          unchanged_entries = [
+              entry for entry in old_entries if entry[0] not in changed_set
+          ]
+          old_by_path = {}
+          for entry in old_entries:
+              old_by_path.setdefault(entry[0], []).append(entry)
+
+          todo_re = re.compile(r'TODO\s*:?\s*(.*)$')
+
+          def extract_entries(relative_path):
+              path = root / relative_path
+              if not path.exists():
+                  return []
+
+              entries = []
+              for line_number, raw_line in enumerate(
+                  path.read_text(encoding='utf-8').splitlines(), start=1
+              ):
+                  if 'TODO' not in raw_line:
+                      continue
+                  hash_position = raw_line.find('#')
+                  comment = (
+                      raw_line[hash_position + 1:]
+                      if hash_position >= 0
+                      else raw_line
+                  )
+                  match = todo_re.search(comment)
+                  if not match:
+                      continue
+                  entries.append(
+                      (relative_path, line_number, match.group(1).strip())
+                  )
+              return entries
+
+          current_entries = []
+          for relative_path in changed_paths:
+              entries = extract_entries(relative_path)
+              previous_count = len(old_by_path.get(relative_path, []))
+              noun_old = 'entry' if previous_count == 1 else 'entries'
+              noun_new = 'entry' if len(entries) == 1 else 'entries'
+              print(
+                  f'{relative_path}: removed/replaced {previous_count} baseline '
+                  f'{noun_old}; found {len(entries)} current {noun_new}'
+              )
+              current_entries.extend(entries)
+
+          all_entries = unchanged_entries + current_entries
+          all_entries.sort(key=lambda entry: (entry[0], entry[1]))
+
+          previous_key = None
+          for path, line_number, _ in all_entries:
+              key = (path, line_number)
+              if previous_key is not None and key < previous_key:
+                  raise SystemExit(f'TODO list ordering is invalid at {key}.')
+              previous_key = key
+
+          output_lines = list(lines[:heading_index + 1])
+          output_lines.append('\n')
+          for path, line_number, message in all_entries:
+              entry = (path, line_number, message)
+              if path in changed_set:
+                  output_lines.append(
+                      f'- [ ] **{path}:{line_number}** - {message}\n'
+                  )
+              else:
+                  output_lines.append(raw_lines[entry] + '\n')
+          output_lines.append('\n')
+          output_lines.extend(lines[section_end:])
+
+          updated_text = ''.join(output_lines)
+          if updated_text == original_text:
+              print('README.md TODO list is already up to date.')
+          else:
+              readme_path.write_text(updated_text, encoding='utf-8')
+              print(
+                  f'Updated TODO entries: {len(old_entries)} -> {len(all_entries)}'
+              )
+          PY
+
+      - name: Commit README changes
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git diff --quiet -- README.md; then
+            echo 'README.md is already up to date.'
+          else
+            git add README.md
+            git commit -m 'docs: update complete TODO list'
+            git push origin HEAD:dev
+          fi
